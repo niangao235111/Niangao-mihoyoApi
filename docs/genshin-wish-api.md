@@ -34,7 +34,7 @@ AuthKey 在 Redis 加密缓存最多 30 分钟，这是本站策略，非官方 
 
 | 方法与路径 | 请求体 | 返回 Result.data |
 | --- | --- | --- |
-| POST `/sync` | `{role, history_url?: string}` | 后台任务；未提供链接则自动授权。HTTP/code 均为 202 |
+| POST `/sync` | `{role, history_url?: string, full?: boolean}` | 后台任务；未提供链接则自动授权。HTTP/code 均为 202 |
 | POST `/sync/status` | `{role, task_id}` | 该账号的任务状态 |
 | POST `/sync/cancel` | `{role, task_id}` | 设置取消标记，当前有限超时请求结束后停止 |
 | POST `/records` | `{role, pool?, rank?, before_id?, limit?, from_date?, to_date?}` | `{list,next_id,has_more}` |
@@ -58,7 +58,9 @@ AuthKey 在 Redis 加密缓存最多 30 分钟，这是本站策略，非官方 
 - 默认页间隔 750ms，通过 `GENSHIN_WISH_PAGE_DELAY_MS` 调整。每页 20 条，每池最多 2000 页，任务最多 20 分钟。
 - 用 end_id 翻页；检查 UID/region 和游标严格前进，每页短事务落库。取消或退出后的迟到页不落库，网络等待不持有事务。
 - 上游 HTTP 429 按 2 秒、4 秒退避，最多额外尝试两次；耗尽后停止，不轮换 IP 绕过限流。AuthKey 生成不自动重试。
-- 当前每次从头回扫上游仍可读取的记录，幂等增加新数据，以补齐上次部分失败留下的旧缺口。没有“遇到任意重复页立即停止”的优化。
+- 默认增量读取：每个卡池只请求到本地已保存的最大记录 ID 所在的那一页，落库后立即结束该卡池；没有历史记录时自动退化为全量。
+- 上次任务状态不是 SUCCESS（PARTIAL / FAILED / CANCELLED / INTERRUPTED）或上一次是导入时，下一次同步自动退回全量回扫一次，用来补上次失败留下的旧缺口；导入的历史也可能不完整，同样回扫。
+- 传 `full: true` 可显式强制全量回扫。增量边界只按最大记录 ID 判断，不保证中途被删的旧记录会被补齐，需要时用 `full` 手动补。
 - 不创建每日快照，不自动迁移旧 gacha_* 表。无法从上游恢复的旧记录需要已有备份。
 - 单次统计/导出最多 100000 条，超限返回 413；明细仍可分页读取。
 

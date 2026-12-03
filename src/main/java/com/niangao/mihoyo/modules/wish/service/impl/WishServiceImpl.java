@@ -64,15 +64,20 @@ public class WishServiceImpl implements WishService {
         String encrypted=supplied==null?null:cipher.encryptValue(supplied,digest+":"+task);
         acquire(account,task);
         try {
+            // 上次任务没有正常跑完（或历史来自导入）时数据可能有缺口，退回全量回扫补一次；
+            // 正常结束后改用增量，只读到本地最新记录那一页为止。
+            WishTask origin=store.latest(account);
+            boolean full=Boolean.TRUE.equals(query.full()) || origin==null
+                    || !"SUCCESS".equals(origin.status()) || "IMPORT".equals(origin.kind());
             store.begin(account,task,"SYNC");
-            workers.execute(()->run(account,task,digest,query.role(),encrypted));
+            workers.execute(()->run(account,task,digest,query.role(),encrypted,full));
             return store.task(account,task);
         } catch(RejectedExecutionException ex) {
             store.finish(task,"FAILED","genshin_wishes","wish_workers_busy",null);release(account,task);
             throw new BusinessException(429,"祈愿同步任务繁忙，请稍后再试");
         } catch(RuntimeException ex){release(account,task);throw safe(ex);}
     }
-    private void run(long account,String task,String digest,WishRoleRequest role,String encrypted) {
+    private void run(long account,String task,String digest,WishRoleRequest role,String encrypted,boolean full) {
         String stage="genshin_wish_auth";
         Map<String,Object> progress=new LinkedHashMap<>();
         Map<String,Object> lastRequest=new LinkedHashMap<>();
@@ -90,7 +95,11 @@ public class WishServiceImpl implements WishService {
             redis.opsForValue().set(cache,cipher.encryptValue(key,cache),Duration.ofMinutes(30));
             long deadline=System.nanoTime()+Duration.ofMinutes(20).toNanos();
             stage="genshin_wishes";
+            // 增量模式先取各卡池已保存的最大 ID 作为边界；没有历史记录时自动退化为全量。
+            Map<String,String> known=full?Map.of():store.maxRecordIds(account);
+            progress.put("mode",full?"full":"incremental");
             for(String pool:POOLS) {
+                String boundary=known.get(pool);
                 String cursor="0"; boolean done=false; int count=0;
                 for(int page=0;page<2000;page++) {
                     check(account,task,digest,deadline);
@@ -108,9 +117,14 @@ public class WishServiceImpl implements WishService {
                     }
                     cursor=records.get(records.size()-1).id();
                     count+=records.size();
-                    progress.put(pool,Map.of("cursor",cursor,"finished",false,"pages",page+1,"count",count));
+                    // 本页出现不晚于边界的旧记录，说明更新的记录已经全部取完，落库后结束该卡池。
+                    boolean reached=boundary!=null && reached(boundary,records);
+                    progress.put(pool,reached
+                            ?Map.of("cursor",cursor,"finished",true,"pages",page+1,"count",count,"reached_known",true)
+                            :Map.of("cursor",cursor,"finished",false,"pages",page+1,"count",count));
                     store.save(account,task,records,progress);
-                    // 从头回扫所有可读取记录，使上次任务的旧缺口也能补齐；落库仍是幂等增量。
+                    if(reached) {done=true;break;}
+                    // 全量模式继续回扫，补齐历史与上次失败留下的旧缺口。
                     if(delay>0) Thread.sleep(delay);
                 }
                 if(!done) throw new BusinessException(422,"祈愿分页超过任务上限",Map.of("reason","wish_page_limit"));
@@ -130,6 +144,12 @@ public class WishServiceImpl implements WishService {
                 store.finish(task,taskState.insertedCount()>0?"PARTIAL":"FAILED",failedStage,reason,code);
             } catch(RuntimeException ignored) { /* 数据库/Redis 不可用时，后续状态查询按锁租期标记中断。 */ }
         } finally {release(account,task);}
+    }
+    /** 增量边界：本页是否已经碰到不晚于本地最大 ID 的旧记录。 */
+    private static boolean reached(String boundary,List<WishRecord> records) {
+        BigInteger limit=new BigInteger(boundary);
+        for(WishRecord record:records) if(new BigInteger(record.id()).compareTo(limit)<=0) return true;
+        return false;
     }
     private List<WishRecord> page(long account,String task,String digest,long deadline,String key,WishRoleRequest role,String pool,String cursor) throws InterruptedException {
         for(int attempt=0;;attempt++) {

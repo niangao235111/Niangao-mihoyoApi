@@ -12,6 +12,14 @@ X-Workspace-CSRF: {{csrf}}
 
 {"role":{"game_uid":"500000001","region":"cn_qd01","game_biz":"hk4e_cn"}}
 
+### 强制全量回扫（补历史缺口时使用）；不传 full 时默认只读新增
+POST {{base}}/api/workbench/genshin/wishes/sync
+Content-Type: application/json
+Cookie: ng_workbench={{cookie}}
+X-Workspace-CSRF: {{csrf}}
+
+{"role":{"game_uid":"500000001","region":"cn_qd01","game_biz":"hk4e_cn"},"full":true}
+
 ### 查询进度（取消时将路径改为 /sync/cancel）
 POST {{base}}/api/workbench/genshin/wishes/sync/status
 Content-Type: application/json

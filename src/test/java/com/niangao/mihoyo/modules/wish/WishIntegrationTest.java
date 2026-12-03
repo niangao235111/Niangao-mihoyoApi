@@ -109,6 +109,32 @@ class WishIntegrationTest {
         assertEquals(2,WishCodec.importRecords(exported,role).size());
         assertFalse(exported.toString().contains("authkey"));assertFalse(exported.toString().contains(secret.stoken()));
     }
+    @Test void incrementalSyncStopsAtKnownBoundaryAndExplicitFullRescans() throws Exception {
+        when(upstream.page(anyString(),eq(role),eq("301"),eq("0"))).thenReturn(List.of(record("1000","301",5),record("999","301",3)));
+        WishTask first=service.sync(secret,digest,new WishSyncRequest(role,null));
+        assertEquals("SUCCESS",waitTask(first.taskId()).status());
+        assertEquals(2,service.summary(secret,role).total());
+        assertEquals("full",json.valueToTree(store.task(account,first.taskId()).progress()).path("mode").asText());
+        clearInvocations(upstream);redis.delete(cooldown());
+        // 上游只多了一条新记录，边界页会把已知记录一起带回来。
+        when(upstream.page(anyString(),eq(role),eq("301"),eq("0"))).thenReturn(List.of(record("1001","301",4),record("1000","301",5),record("999","301",3)));
+        WishTask second=service.sync(secret,digest,new WishSyncRequest(role,null));
+        WishTask incremental=waitTask(second.taskId());
+        assertEquals("SUCCESS",incremental.status(),incremental.toString());
+        assertEquals(1,incremental.insertedCount());assertEquals(2,incremental.duplicateCount());
+        var progress=json.valueToTree(incremental.progress());
+        assertEquals("incremental",progress.path("mode").asText());
+        assertTrue(progress.path("301").path("reached_known").asBoolean());
+        // 只请求一页就停止，没有回扫整个历史。
+        verify(upstream,times(1)).page(anyString(),eq(role),eq("301"),eq("0"));
+        assertEquals(3,service.summary(secret,role).total());
+        redis.delete(cooldown());
+        WishTask full=service.sync(secret,digest,new WishSyncRequest(role,null,true));
+        WishTask rescanned=waitTask(full.taskId());
+        assertEquals("SUCCESS",rescanned.status(),rescanned.toString());
+        assertEquals("full",json.valueToTree(rescanned.progress()).path("mode").asText());
+        assertEquals(0,rescanned.insertedCount());assertEquals(3,rescanned.duplicateCount());
+    }
     @Test void partialFailureRetainsDataAndNextRunRepairsOlderGap() throws Exception {
         when(upstream.page(anyString(),eq(role),eq("301"),eq("0"))).thenReturn(List.of(record("200","301",5)));
         when(upstream.page(anyString(),eq(role),eq("301"),eq("200"))).thenThrow(new BusinessException(502,"sensitive upstream URL",Map.of("stage","genshin_wishes","reason","upstream_network_error")));
@@ -118,6 +144,8 @@ class WishIntegrationTest {
         redis.delete(cooldown());
         when(upstream.page(anyString(),eq(role),eq("301"),eq("200"))).thenReturn(List.of(record("199","400",4)));
         WishTask retry=service.sync(secret,digest,new WishSyncRequest(role,null));WishTask finished=waitTask(retry.taskId());assertEquals("SUCCESS",finished.status(),finished.toString());assertEquals(2,service.summary(secret,role).total());
+        // 上次没跑完，本次自动退回全量回扫，才能补到比最新记录更旧的缺口。
+        assertEquals("full",json.valueToTree(finished.progress()).path("mode").asText());
     }
     @Test void cancellationPreventsLatePageWriteAndConcurrentAccountJob() throws Exception {
         CountDownLatch entered=new CountDownLatch(1),release=new CountDownLatch(1);

@@ -95,6 +95,13 @@ public class WishMapper {
         List<WishRecord> page=List.copyOf(values.subList(0,Math.min(values.size(),limit)));
         return new WishPage(page,page.isEmpty()?null:page.get(page.size()-1).id(),more);
     }
+    /** 各卡池已保存的最大记录 ID，用于增量读取时判断边界。 */
+    public Map<String,String> maxRecordIds(long account) {
+        Map<String,String> result=new HashMap<>();
+        db.query("SELECT pool_group,MAX(record_id) AS max_id FROM ng_genshin_wish_record WHERE account_id=? GROUP BY pool_group",
+                (RowCallbackHandler)r->result.put(r.getString("pool_group"),r.getBigDecimal("max_id").toPlainString()),account);
+        return result;
+    }
     public List<WishRecord> all(long account) {
         var result=db.query("SELECT * FROM ng_genshin_wish_record WHERE account_id=? ORDER BY record_id ASC LIMIT 100001",recordMapper,account);
         if(result.size()>100000) throw new BusinessException(413,"记录超过单次分析或导出的 100000 条上限，请使用分页明细");
